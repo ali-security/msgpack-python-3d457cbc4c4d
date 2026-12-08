@@ -4,6 +4,7 @@ from pytest import raises
 from msgpack import packb, unpackb, Unpacker, FormatError, StackError, OutOfData
 
 import datetime
+import sys
 
 
 class DummyException(Exception):
@@ -28,6 +29,22 @@ def test_raise_from_object_hook():
         unpackb,
         packb({"fizz": {"buzz": "spam"}}),
         object_pairs_hook=hook,
+    )
+
+    up = Unpacker(object_hook=hook)
+
+    def up_unpack(x):
+        up.feed(x)
+        return up.unpack()
+
+    raises(DummyException, up_unpack, packb({}))
+    raises(DummyException, up_unpack, packb({"fizz": "buzz"}))
+    raises(DummyException, up_unpack, packb({"fizz": "buzz"}))
+    raises(DummyException, up_unpack, packb({"fizz": {"buzz": "spam"}}))
+    raises(
+        DummyException,
+        up_unpack,
+        packb({"fizz": {"buzz": "spam"}}),
     )
 
 
@@ -60,3 +77,69 @@ def test_strict_map_key():
     packed = packb(invalid, use_bin_type=True)
     with raises(ValueError):
         unpackb(packed, raw=False, strict_map_key=True)
+
+
+def test_unpacker_should_not_crash_after_exception():
+    up = Unpacker()  # default: strict_map_key=True
+    up.feed(b"\x83\x73\xc4\x00")  # fixmap(3): int key (rejected) + empty bin8
+    try:
+        up.unpack()  # ValueError: int is not allowed for map key ...
+    except Exception:
+        pass
+    up.skip()  # SIGSEGV (resumes from a corrupt parser context)
+
+
+def test_unpacker_usable_after_strict_map_key_error():
+    up = Unpacker()  # default: strict_map_key=True
+    up.feed(b"\x83\x73\xc4\x00")  # fixmap(3): int key (rejected) + empty bin8
+    with raises(ValueError):
+        up.unpack()
+    # Must not resume the aborted map from its corrupt parser state.
+    up.unpack()
+    up.feed(packb([1, 2]))
+    assert up.unpack() == [1, 2]
+
+
+def test_unpacker_usable_after_object_hook_error():
+    raised = []
+
+    def hook(obj):
+        if not raised:
+            raised.append(obj)
+            raise DummyException
+        return obj
+
+    up = Unpacker(object_hook=hook)
+    # The hook raises after the map has taken its key and value, so the
+    # aborted map must not be resumed with the key it has already released.
+    up.feed(packb({"fizz": 1}))
+    with raises(DummyException):
+        up.unpack()
+    up.feed(packb({"spam": "eggs"}))
+    assert list(up)[-1] == {"spam": "eggs"}
+
+
+def test_unpacker_skip_error_does_not_release_unpacked_objects():
+    up = Unpacker()
+    up.feed(packb([[1], [[2]]]))
+    obj = up.unpack()
+    inner = obj[1][0]
+    refcount = sys.getrefcount(inner)
+
+    up.feed(b"\x91\x91\x91\xc1")  # nested fixarray(len=1) [ (undefined tag) ]
+    with raises(FormatError):
+        up.skip()
+    assert sys.getrefcount(inner) == refcount
+
+    up = Unpacker()
+    up.feed(packb([[1], [[2]]]))
+    obj = up.unpack()
+    inner = obj[1][0]
+    refcount = sys.getrefcount(inner)
+
+    up.feed(b"\x91" * 3000)  # nested fixarray(len=1)
+    # the pure Python fallback's skip() reports the overflow as RecursionError
+    with raises((StackError, RecursionError)):
+        up.skip()
+    assert sys.getrefcount(inner) == refcount
+    assert obj == [[1], [[2]]]
